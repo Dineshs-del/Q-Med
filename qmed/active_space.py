@@ -1,6 +1,8 @@
 """Active-space reduction, fermion-to-qubit mapping, and qubit resource estimation."""
 
 from dataclasses import asdict, dataclass
+from functools import lru_cache
+import math
 from typing import Any, Dict, Optional, Tuple, Union
 
 from qiskit.quantum_info import SparsePauliOp
@@ -11,8 +13,16 @@ from qiskit_nature.second_q.transformers import ActiveSpaceTransformer, FreezeCo
 from rdkit import Chem
 
 from qmed.classical import AtomInput, format_atoms_for_pyscf
-from qmed.config import DEFAULT_BASIS
-from qmed.molecules import BenchmarkMolecule, get_benchmark
+from qmed.config import (
+    BATCH_GEOMETRY_SEED,
+    DEFAULT_BASIS,
+    HIGH_RELIABILITY_ERROR_HA,
+)
+from qmed.molecules import BenchmarkMolecule, get_benchmark, smiles_to_3d_coordinates
+
+# Default constants for rough order-of-magnitude shot-budget estimation (chemical accuracy = 1.6 mHa)
+SHOT_ESTIMATE_TARGET_PRECISION_HA: float = HIGH_RELIABILITY_ERROR_HA
+SHOT_ESTIMATE_TYPICAL_COEFF_HA: float = 0.1
 
 # STO-3G spatial orbital count per element symbol (H..Ar)
 STO3G_ORBITALS_BY_SYMBOL: Dict[str, int] = {
@@ -77,6 +87,7 @@ class ActiveSpaceSummary:
     energy_offset_ha: float
     estimated_uccsd_parameters: int = 0
     estimated_circuit_depth: int = 0
+    pauli_term_count: Optional[int] = None
 
     def to_dict(self) -> Dict[str, Any]:
         """Return a JSON-serializable dictionary of active-space metadata."""
@@ -91,6 +102,59 @@ class PreparedQuantumProblem:
     mapper: QubitMapper
     qubit_op: SparsePauliOp
     summary: ActiveSpaceSummary
+
+
+def estimate_pauli_terms_analytic(active_spatial_orbitals: int) -> int:
+    """Analytic O(N_o^4) order-of-magnitude estimate of Pauli terms in a molecular Hamiltonian.
+
+    In second quantization, the two-electron repulsion tensor contains O(N_o^4) spatial-orbital
+    integrals before symmetry reductions and qubit-mapping cancellations. This function returns
+    ``N_o ** 4`` (for ``N_o >= 1``, or ``0`` for ``N_o == 0``) as a clearly labeled analytic
+    estimate for molecules too large to construct the explicit qubit Hamiltonian.
+    """
+    n_o = max(0, int(active_spatial_orbitals))
+    if n_o == 0:
+        return 0
+    return int(n_o ** 4)
+
+
+def estimate_shots_per_energy_eval(
+    num_pauli_terms: int,
+    target_precision_ha: float = SHOT_ESTIMATE_TARGET_PRECISION_HA,
+    typical_coeff_scale_ha: float = SHOT_ESTIMATE_TYPICAL_COEFF_HA,
+) -> int:
+    """Return a rough order-of-magnitude shot budget per VQE energy evaluation.
+
+    Formula:
+        ``N_shots = ceil(M * (c_typ / epsilon)^2)``
+
+    where:
+        - ``M`` (``num_pauli_terms``) is the number of Pauli terms in the qubit Hamiltonian
+          (exact mapped count for eligible systems, or analytic ``O(N_o^4)`` estimate otherwise).
+        - ``epsilon`` (``target_precision_ha``) is the target statistical standard error in Hartree
+          (default ``0.0016 Ha`` = ``1.6 mHa``, chemical accuracy).
+        - ``c_typ`` (``typical_coeff_scale_ha``) is a representative non-identity Pauli
+          coefficient scale in Hartree (default ``0.1 Ha``).
+
+    Assumptions (rough order-of-magnitude estimate only):
+        1. Each Pauli string ``P_i`` is sampled independently with no commuting-group
+           (qubit-wise or general commuting) measurement compression.
+        2. Per-term operator variance is conservatively bounded by ``Var(P_i) <= 1``.
+        3. Coefficient magnitudes are represented by a single uniform scale ``c_typ = 0.1 Ha``
+           so the same documented formula applies consistently to both exact mapped Hamiltonians
+           and analytic ``O(N_o^4)`` estimates where explicit coefficients are unavailable.
+        4. Hardware gate/readout noise bias is excluded (statistical shot noise only).
+        5. Estimates shots for a single energy evaluation, not total shots across all VQE
+           optimizer iterations.
+    """
+    m = max(0, int(num_pauli_terms))
+    if m == 0:
+        return 0
+    eps = float(target_precision_ha)
+    if eps <= 0.0:
+        raise ValueError(f"target_precision_ha must be positive, got {target_precision_ha}.")
+    c_typ = abs(float(typical_coeff_scale_ha))
+    return int(math.ceil(m * ((c_typ / eps) ** 2)))
 
 
 def estimate_circuit_depth(
@@ -273,6 +337,7 @@ def prepare_active_space_problem(
         energy_offset_ha=constants_sum,
         estimated_uccsd_parameters=est_params,
         estimated_circuit_depth=est_depth,
+        pauli_term_count=int(len(qubit_op)),
     )
 
     return PreparedQuantumProblem(
@@ -300,6 +365,52 @@ def prepare_benchmark_problem(
         active_space=active_space,
         mapping=mapping,
         molecule_id=bm.id,
+    )
+
+
+@lru_cache(maxsize=64)
+def count_exact_pauli_terms(
+    smiles: str,
+    benchmark_id: Optional[str] = None,
+    frozen_core: bool = True,
+    active_space: Optional[Tuple[int, int]] = None,
+    mapping: Optional[str] = None,
+    basis: str = DEFAULT_BASIS,
+    geometry_seed: int = BATCH_GEOMETRY_SEED,
+) -> Tuple[int, str, Tuple[int, int]]:
+    """Compute the exact number of Pauli terms in the mapped qubit Hamiltonian.
+
+    Reuses Q-Med's existing PySCFDriver + Qiskit Nature active-space transformer +
+    qubit mapper code path (``prepare_benchmark_problem`` / ``prepare_active_space_problem``)
+    and caches results to avoid repeated PySCF runs during UI reruns or batch screening.
+
+    Returns:
+        Tuple of ``(pauli_term_count, canonical_mapping, (active_electrons, active_orbitals))``.
+    """
+    if benchmark_id is not None:
+        prepared = prepare_benchmark_problem(
+            benchmark=benchmark_id,
+            frozen_core=frozen_core,
+            active_space=active_space,
+            mapping=mapping,
+        )
+    else:
+        atoms, _, canonical_smiles, _ = smiles_to_3d_coordinates(smiles, seed=geometry_seed)
+        prepared = prepare_active_space_problem(
+            atoms=atoms,
+            basis=basis,
+            charge=0,
+            spin=0,
+            frozen_core=frozen_core,
+            active_space=active_space,
+            mapping=mapping,
+            molecule_id=canonical_smiles,
+        )
+
+    return (
+        int(len(prepared.qubit_op)),
+        prepared.summary.mapping,
+        (prepared.summary.active_electrons, prepared.summary.active_spatial_orbitals),
     )
 
 

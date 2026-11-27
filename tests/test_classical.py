@@ -6,6 +6,7 @@ from qmed.classical import (
     clear_classical_cache,
     compute_all_benchmark_references,
     run_benchmark_reference,
+    run_ccsd_t_reference,
     run_classical_reference,
 )
 
@@ -98,3 +99,80 @@ def test_invalid_active_space_raises() -> None:
     """Ensure impossible active spaces raise a clear ValueError."""
     with pytest.raises(ValueError, match="Invalid active_electrons"):
         run_classical_reference("H 0 0 0; H 0 0 0.735", active_space=(4, 2))
+
+
+def test_ccsd_and_ccsd_t_closed_shell_benchmarks() -> None:
+    """Verify frozen-core CCSD and CCSD(T) match FCI on 2e systems and closely track H2O CASCI(8e, 6o)."""
+    h2 = run_benchmark_reference("H2", frozen_core=False)
+    assert h2.ccsd_t_status == "CONVERGED"
+    assert h2.ccsd_converged is True
+    assert h2.ccsd_energy is not None and h2.ccsd_t_energy is not None
+    # For 2 electrons, CCSD is exact and perturbative (T) is identically 0
+    assert h2.ccsd_energy == pytest.approx(h2.fci_energy, abs=1e-6)
+    assert h2.ccsd_t_energy == pytest.approx(h2.ccsd_energy, abs=1e-10)
+
+    lih_fc = run_benchmark_reference("LiH", frozen_core=True)
+    assert lih_fc.ccsd_t_status == "CONVERGED"
+    assert lih_fc.ccsd_frozen_orbitals == 1
+    assert lih_fc.ccsd_energy == pytest.approx(lih_fc.fci_energy, abs=1e-6)
+    assert lih_fc.ccsd_t_energy == pytest.approx(lih_fc.ccsd_energy, abs=1e-10)
+
+    h2o_fc = run_benchmark_reference("H2O", frozen_core=True)
+    assert h2o_fc.ccsd_t_status == "CONVERGED"
+    assert h2o_fc.ccsd_frozen_orbitals == 1
+    assert h2o_fc.ccsd_energy is not None and h2o_fc.ccsd_t_energy is not None
+    # Near equilibrium, frozen-core CCSD(T) recovers almost all of CASCI(8e, 6o) correlation energy
+    assert h2o_fc.ccsd_t_energy <= h2o_fc.ccsd_energy <= h2o_fc.hf_energy
+    assert abs(h2o_fc.ccsd_t_energy - h2o_fc.fci_energy) < 1e-3
+
+
+def test_ccsd_t_skips_open_shell_gracefully() -> None:
+    """Open-shell systems (spin != 0) must skip CCSD(T) cleanly with a clear message instead of crashing."""
+    oh_radical = run_classical_reference(
+        atoms="O 0 0 0; H 0 0 0.97",
+        basis="STO-3G",
+        charge=0,
+        spin=1,
+        frozen_core=True,
+        molecule_id="OH_radical",
+    )
+    assert oh_radical.hf_converged is True
+    assert oh_radical.ccsd_energy is None
+    assert oh_radical.ccsd_t_energy is None
+    assert oh_radical.ccsd_t_status == "SKIPPED_OPEN_SHELL"
+    assert "open-shell" in oh_radical.ccsd_t_note.lower()
+
+
+def test_ccsd_t_skips_zero_virtual_atom_gracefully() -> None:
+    """Closed-shell atoms with zero virtual orbitals in STO-3G (He) skip CCSD(T) cleanly."""
+    he = run_classical_reference(
+        atoms="He 0 0 0",
+        basis="STO-3G",
+        charge=0,
+        spin=0,
+        frozen_core=False,
+        molecule_id="He",
+    )
+    assert he.hf_converged is True
+    assert he.ccsd_energy is None
+    assert he.ccsd_t_energy is None
+    assert he.ccsd_t_status == "SKIPPED_NO_VIRTUALS"
+    assert "virtual" in he.ccsd_t_note.lower()
+
+
+def test_run_ccsd_t_reference_without_fci() -> None:
+    """run_ccsd_t_reference computes HF + frozen-core CCSD/CCSD(T) while skipping FCI cleanly."""
+    res = run_ccsd_t_reference(
+        atoms="O 0 0 0; H 0 0.75695 0.585882; H 0 -0.75695 0.585882",
+        basis="STO-3G",
+        frozen_core=True,
+        molecule_id="H2O_ccsd_only",
+    )
+    assert res.fci_energy is None
+    assert res.fci_converged is False
+    assert res.fci_skipped_reason is not None
+    assert res.ccsd_t_status == "CONVERGED"
+    assert res.ccsd_energy is not None
+    assert res.ccsd_t_energy is not None
+    assert res.ccsd_t_energy < res.hf_energy
+

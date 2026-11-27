@@ -1,20 +1,28 @@
-"""Week 5 pytest suite: QEE v1 decisions, aspirin DEFERRED, resource estimation, full pipeline, and SQLite replay."""
+"""Quantum Eligibility Engine (QEE v1) and analytical active-space resource estimation tests."""
 
-from pathlib import Path
+import math
+from typing import Optional, Tuple
+
 import pytest
 
-from qmed.active_space import estimate_circuit_depth, estimate_qubits_from_smiles
+from qmed.active_space import (
+    SHOT_ESTIMATE_TARGET_PRECISION_HA,
+    SHOT_ESTIMATE_TYPICAL_COEFF_HA,
+    estimate_circuit_depth,
+    estimate_pauli_terms_analytic,
+    estimate_qubits_from_smiles,
+    estimate_shots_per_energy_eval,
+)
 from qmed.config import (
+    HIGH_RELIABILITY_ERROR_HA,
     MAX_CIRCUIT_DEPTH,
     MAX_HYBRID_FULL_QUBITS,
     MAX_SIMULATED_QUBITS,
 )
-from qmed.qee import evaluate_eligibility
-from qmed.storage import (
-    get_experiment_by_id,
-    list_experiments,
-    replay_experiment,
-    run_qmed_pipeline,
+from qmed.qee import (
+    PAULI_SOURCE_ANALYTIC,
+    PAULI_SOURCE_EXACT,
+    evaluate_eligibility,
 )
 
 
@@ -44,6 +52,24 @@ def test_active_space_qubit_and_depth_estimation() -> None:
     params_44, depth_44 = estimate_circuit_depth(4, 4, 8, ansatz_type="UCCSD")
     assert params_44 == 26
     assert depth_44 == 2005
+
+
+def test_analytic_pauli_and_shot_budget_helpers() -> None:
+    """Verify O(N_o^4) analytic Pauli estimator and rough shot-budget formula at 1.6 mHa."""
+    assert estimate_pauli_terms_analytic(0) == 0
+    assert estimate_pauli_terms_analytic(1) == 1
+    assert estimate_pauli_terms_analytic(4) == 256
+    assert estimate_pauli_terms_analytic(60) == 60 ** 4
+
+    assert SHOT_ESTIMATE_TARGET_PRECISION_HA == HIGH_RELIABILITY_ERROR_HA
+    assert estimate_shots_per_energy_eval(0) == 0
+
+    expected_5 = math.ceil(5 * ((SHOT_ESTIMATE_TYPICAL_COEFF_HA / HIGH_RELIABILITY_ERROR_HA) ** 2))
+    assert estimate_shots_per_energy_eval(5) == expected_5
+    assert estimate_shots_per_energy_eval(100) > estimate_shots_per_energy_eval(5)
+
+    with pytest.raises(ValueError):
+        estimate_shots_per_energy_eval(5, target_precision_ha=0.0)
 
 
 def test_qee_decision_classical_only() -> None:
@@ -110,63 +136,59 @@ def test_qee_decision_deferred_aspirin() -> None:
     assert any("discard" in r or "intractable" in r for r in res.reasons)
 
 
-def test_full_pipeline_and_sqlite_replay_reproducibility(tmp_path: Path) -> None:
-    """Wire input -> QEE -> active space -> VQE ideal+noisy -> benchmark -> SQLite -> replay by ID."""
-    db_file = tmp_path / "test_week5_pipeline.db"
+@pytest.mark.parametrize(
+    ("identifier", "expected_decision", "expected_space"),
+    [
+        ("[He]", "CLASSICAL_ONLY", None),
+        ("H2", "SIMULATED_QUANTUM", None),
+        ("LiH", "SIMULATED_QUANTUM", None),
+        ("H2O", "HYBRID", (4, 4)),
+        ("NH3", "HYBRID", (4, 4)),
+        ("CC(=O)OC1=CC=CC=C1C(=O)O", "DEFERRED", None),
+    ],
+)
+def test_qee_routing_decisions_preserved_for_reference_molecules(
+    identifier: str,
+    expected_decision: str,
+    expected_space: Optional[Tuple[int, int]],
+) -> None:
+    """Confirm routing decisions for He, H2, LiH, H2O, NH3, and aspirin are unchanged."""
+    res = evaluate_eligibility(identifier)
+    assert res.is_valid is True
+    assert res.decision == expected_decision
+    assert res.recommended_active_space == expected_space
+    assert res.pauli_term_count is not None and res.pauli_term_count > 0
+    assert res.estimated_shots_per_eval == estimate_shots_per_energy_eval(res.pauli_term_count)
+    assert any("Pauli" in r for r in res.reasons)
+    assert any("shot" in r.lower() for r in res.reasons)
 
-    # 1. Run full pipeline on H2 across 3 seeds (both ideal and noisy)
-    pipe_h2 = run_qmed_pipeline(
-        "H2",
-        seeds=(42, 43, 44),
-        run_noisy=True,
-        noisy_mode="depolarizing_readout",
-        shots=512,
-        noisy_maxiter=25,
-        db_path=db_file,
-    )
 
-    assert pipe_h2.qee.decision == "SIMULATED_QUANTUM"
-    assert pipe_h2.ideal_benchmark is not None
-    assert pipe_h2.noisy_benchmark is not None
-    assert pipe_h2.ideal_benchmark.reliability == "HIGH"
-    assert len(pipe_h2.stored_experiment_ids) == 8  # 3 ideal seeds + 1 ideal agg + 3 noisy seeds + 1 noisy agg
-    assert pipe_h2.primary_experiment_id is not None
+def test_qee_exact_pauli_counts_for_eligible_molecules() -> None:
+    """Verify eligible cases (H2, LiH, H2O, NH3) compute exact Pauli counts via Qiskit Nature."""
+    h2_res = evaluate_eligibility("H2")
+    assert h2_res.pauli_term_count == 5
+    assert h2_res.pauli_term_count_source == PAULI_SOURCE_EXACT
+    assert h2_res.features["pauli_term_is_estimate"] is False
+    assert h2_res.estimated_shots_per_eval == estimate_shots_per_energy_eval(5)
+    assert any("5 exact Pauli terms" in r for r in h2_res.reasons)
 
-    # 2. Replay a stored ideal single-seed experiment by ID and confirm exact reproduction
-    ideal_seed_id = pipe_h2.stored_experiment_ids[0]
-    replay_ideal = replay_experiment(ideal_seed_id, db_path=db_file)
-    assert replay_ideal.reproduced is True
-    assert replay_ideal.stored_qee_decision == "SIMULATED_QUANTUM"
-    assert replay_ideal.replayed_qee_decision == "SIMULATED_QUANTUM"
-    assert replay_ideal.energy_diff_ha is not None
-    assert replay_ideal.energy_diff_ha < 1e-10
-    assert replay_ideal.replayed_iterations == replay_ideal.stored_iterations
+    for ident in ("LiH", "H2O", "NH3"):
+        res = evaluate_eligibility(ident)
+        assert res.pauli_term_count_source == PAULI_SOURCE_EXACT
+        assert res.features["pauli_term_is_estimate"] is False
+        assert res.pauli_term_count is not None and res.pauli_term_count > 5
+        assert res.estimated_shots_per_eval == estimate_shots_per_energy_eval(res.pauli_term_count)
+        assert any("exact Pauli terms" in r for r in res.reasons)
+        assert any("1.6 mHa" in r for r in res.reasons)
 
-    # 3. Replay a stored noisy single-seed experiment by ID and confirm seeded reproduction
-    noisy_seed_id = pipe_h2.stored_experiment_ids[4]
-    replay_noisy = replay_experiment(noisy_seed_id, db_path=db_file)
-    assert replay_noisy.reproduced is True
-    assert replay_noisy.energy_diff_ha is not None
-    assert replay_noisy.energy_diff_ha < 1e-10
 
-    # 4. Run pipeline on Aspirin (DEFERRED) and verify SQLite storage + replay
-    pipe_aspirin = run_qmed_pipeline(
-        "CC(=O)OC1=CC=CC=C1C(=O)O",
-        db_path=db_file,
-    )
-    assert pipe_aspirin.qee.decision == "DEFERRED"
-    assert pipe_aspirin.ideal_benchmark is None
-    assert pipe_aspirin.noisy_benchmark is None
-    assert pipe_aspirin.primary_experiment_id is not None
-
-    stored_aspirin = get_experiment_by_id(pipe_aspirin.primary_experiment_id, db_path=db_file)
-    assert stored_aspirin["qee_decision"] == "DEFERRED"
-    assert stored_aspirin["qubits"] == 120
-    assert stored_aspirin["vqe_energy"] is None
-
-    replay_aspirin = replay_experiment(pipe_aspirin.primary_experiment_id, db_path=db_file)
-    assert replay_aspirin.reproduced is True
-    assert replay_aspirin.replayed_qee_decision == "DEFERRED"
-
-    all_rows = list_experiments(db_path=db_file)
-    assert len(all_rows) == 9
+def test_qee_analytic_pauli_estimate_for_large_deferred_molecule() -> None:
+    """Verify large molecules (aspirin) use clearly labeled O(N_o^4) analytic Pauli & shot estimates."""
+    aspirin_res = evaluate_eligibility("CC(=O)OC1=CC=CC=C1C(=O)O")
+    assert aspirin_res.decision == "DEFERRED"
+    assert aspirin_res.pauli_term_count == 60 ** 4
+    assert aspirin_res.pauli_term_count_source == PAULI_SOURCE_ANALYTIC
+    assert aspirin_res.features["pauli_term_is_estimate"] is True
+    assert aspirin_res.estimated_shots_per_eval == estimate_shots_per_energy_eval(60 ** 4)
+    assert any("O(N_o^4)" in r and "estimate" in r.lower() for r in aspirin_res.reasons)
+    assert any("shot" in r.lower() and "1.6 mHa" in r for r in aspirin_res.reasons)

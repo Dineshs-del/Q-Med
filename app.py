@@ -17,6 +17,13 @@ from qmed.batch import (
     run_batch_screening,
     validate_batch_csv,
 )
+from qmed.benchmark import (
+    BondDissociationScanResult,
+    SCANS_DIR,
+    get_default_scan_grid,
+    load_bond_scan_json,
+    run_bond_dissociation_scan,
+)
 from qmed.config import (
     BATCH_CUSTOM_GEOMETRY_CAPTION,
     BATCH_DEFAULT_MAX_SIMULATED,
@@ -154,6 +161,11 @@ PLAIN_LANGUAGE_GLOSSARY: Dict[str, str] = {
         "ground-state energy within the chosen basis set and active orbital window, computed classically with PySCF. "
         "Because FCI cost grows exponentially with system size, it is only tractable for small active spaces."
     ),
+    "CCSD(T)": (
+        "Coupled Cluster Singles, Doubles, and Perturbative Triples — the standard classical 'gold-standard' "
+        "post-Hartree–Fock reference for closed-shell molecules near equilibrium. It scales polynomially O(N^7) "
+        "so it stays tractable beyond exact FCI, though it can struggle on strongly stretched multireference bonds."
+    ),
     "VQE": (
         "Variational Quantum Eigensolver — a hybrid quantum-classical algorithm where a quantum circuit "
         "prepares a trial molecular state and a classical optimizer adjusts the circuit angles to minimize the measured energy."
@@ -174,6 +186,11 @@ PLAIN_LANGUAGE_GLOSSARY: Dict[str, str] = {
         "The number of repeated quantum circuit measurements used to estimate an average energy in noisy or "
         "hardware simulation. More shots reduce statistical sampling noise (which scales as 1/√shots)."
     ),
+    "Pauli terms": (
+        "The tensor-product Pauli strings (combinations of I, X, Y, Z operators on qubits) that make up a mapped "
+        "molecular qubit Hamiltonian. Each term (or commuting group of terms) must be measured on the quantum "
+        "circuit to estimate the total energy, so Pauli term count directly drives VQE measurement overhead."
+    ),
     "noise": (
         "Physical hardware imperfections modeled in Qiskit Aer, including gate depolarizing errors (random qubit "
         "flips during 1-qubit and 2-qubit gates) and readout errors (misclassifying a 0 as 1 during measurement)."
@@ -188,8 +205,11 @@ PLAIN_LANGUAGE_GLOSSARY: Dict[str, str] = {
         "UNRELIABLE (error > 50 mHa or unconverged), and INVALID (violates the variational lower bound on an ideal run)."
     ),
     "quantum advantage": (
-        "Whether the quantum simulation outperformed classical exact methods in accuracy and speed. For small molecules "
-        "where classical PySCF FCI solves the exact energy in milliseconds, the honest verdict is NO_DEMONSTRATED_ADVANTAGE."
+        "A rule-based verdict reflecting whether an exact classical FCI/CASCI reference was solved in the matched active space "
+        "and whether the VQE result is reliable. Wall-clock runtimes of classical statevector simulation are never used to "
+        "judge advantage. When exact PySCF FCI/CASCI is solved and VQE reliability is HIGH, MEDIUM, or LOW (at least 3 seeds), "
+        "the verdict is NO_DEMONSTRATED_ADVANTAGE; UNRELIABLE or INVALID runs (or missing references) receive "
+        "INSUFFICIENT_EVIDENCE. POTENTIAL_ADVANTAGE and DEMONSTRATED_ADVANTAGE are reserved for future scale and unreachable here."
     ),
 }
 
@@ -503,8 +523,11 @@ def build_geometry_tables(struct: Structure3DData) -> Tuple[pd.DataFrame, pd.Dat
     return pd.DataFrame(bond_rows), pd.DataFrame(angle_rows)
 
 
-def build_results_dataframe(result: PipelineExecutionResult) -> pd.DataFrame:
-    """Build a comparison DataFrame of Classical HF, Exact FCI/CASCI, Ideal VQE, and Noisy VQE."""
+def build_results_dataframe(
+    result: PipelineExecutionResult,
+    include_ccsd_t: bool = False,
+) -> pd.DataFrame:
+    """Build a comparison DataFrame of Classical HF, Exact FCI/CASCI, optional CCSD/CCSD(T), Ideal VQE, and Noisy VQE."""
     rows: List[Dict[str, Any]] = []
     if result.ideal_benchmark is None:
         return pd.DataFrame(rows)
@@ -550,6 +573,48 @@ def build_results_dataframe(result: PipelineExecutionResult) -> pd.DataFrame:
             "Advantage Verdict": "BASELINE",
         }
     )
+
+    if include_ccsd_t and ideal.ccsd_energy is not None:
+        ccsd_err_mha = abs(ideal.ccsd_energy - ideal.full_frozen_core_fci_energy) * 1000.0
+        rows.append(
+            {
+                "Method": "Classical CCSD (PySCF, Frozen-Core)",
+                "Mode": "coupled_cluster_sd",
+                "Active Space": "full frozen-core",
+                "Qubits": "—",
+                "Depth / Gates": "—",
+                "Mean Energy (Ha)": round(ideal.ccsd_energy, 8),
+                "Matched FCI/CASCI (Ha)": round(ideal.full_frozen_core_fci_energy, 8),
+                "|Mean Error| (mHa)": round(ccsd_err_mha, 4),
+                "Uncertainty ±σ (mHa)": 0.0,
+                "AS Truncation Error (mHa)": 0.0,
+                "Converged": "100%" if ideal.ccsd_t_status == "CONVERGED" else ideal.ccsd_t_status,
+                "Mean Runtime (s)": round(ideal.ccsd_runtime_sec, 4),
+                "Reliability": "CLASSICAL_REF",
+                "Advantage Verdict": "BASELINE",
+            }
+        )
+
+    if include_ccsd_t and ideal.ccsd_t_energy is not None:
+        ccsd_t_err_mha = abs(ideal.ccsd_t_energy - ideal.full_frozen_core_fci_energy) * 1000.0
+        rows.append(
+            {
+                "Method": "Classical CCSD(T) (PySCF, Frozen-Core)",
+                "Mode": "coupled_cluster_sd_t",
+                "Active Space": "full frozen-core",
+                "Qubits": "—",
+                "Depth / Gates": "—",
+                "Mean Energy (Ha)": round(ideal.ccsd_t_energy, 8),
+                "Matched FCI/CASCI (Ha)": round(ideal.full_frozen_core_fci_energy, 8),
+                "|Mean Error| (mHa)": round(ccsd_t_err_mha, 4),
+                "Uncertainty ±σ (mHa)": 0.0,
+                "AS Truncation Error (mHa)": 0.0,
+                "Converged": "100%" if ideal.ccsd_t_status == "CONVERGED" else ideal.ccsd_t_status,
+                "Mean Runtime (s)": round(ideal.ccsd_runtime_sec, 4),
+                "Reliability": "CLASSICAL_REF",
+                "Advantage Verdict": "BASELINE",
+            }
+        )
 
     rows.append(
         {
@@ -725,6 +790,35 @@ def render_molecule_viewer_and_descriptors(
         est_d = preview_qee.features.get("estimated_circuit_depth", 0)
         act_e = preview_qee.features.get("active_electrons", "—")
         act_o = preview_qee.features.get("active_spatial_orbitals", "—")
+        pauli_n = (
+            preview_qee.pauli_term_count
+            if preview_qee.pauli_term_count is not None
+            else preview_qee.features.get("pauli_term_count")
+        )
+        pauli_is_est = bool(
+            preview_qee.features.get(
+                "pauli_term_is_estimate",
+                preview_qee.pauli_term_count_source != "exact_mapped_hamiltonian",
+            )
+        )
+        shots_est = (
+            preview_qee.estimated_shots_per_eval
+            if preview_qee.estimated_shots_per_eval is not None
+            else preview_qee.features.get("estimated_shots_per_eval")
+        )
+        meas_html = ""
+        if pauli_n is not None:
+            pauli_tag = "est." if pauli_is_est else "exact"
+            pauli_fmt = f"~{pauli_n:.1e}" if pauli_n >= 1_000_000 else (f"~{pauli_n:,}" if pauli_is_est else f"{pauli_n:,}")
+            meas_html += (
+                f'<span style="color:#cbd5e1;">·</span>'
+                f'<span class="qmed-telemetry-meta">Pauli: {pauli_fmt} ({pauli_tag})</span>'
+            )
+        if shots_est is not None:
+            meas_html += (
+                f'<span style="color:#cbd5e1;">·</span>'
+                f'<span class="qmed-telemetry-meta">Shots/eval: ~{shots_est:.1e}</span>'
+            )
         geom_tag = "Exact Benchmark Coordinates" if use_bm_coords else "Seeded RDKit MMFF94 Coordinates"
         st.markdown(
             f"""
@@ -738,12 +832,13 @@ def render_molecule_viewer_and_descriptors(
                     <span style="margin:0 10px;color:#cbd5e1;">·</span>
                     <span style="font-size:0.8rem;color:#64748b;">{geom_tag}</span>
                 </div>
-                <div style="display:flex;align-items:center;gap:14px;">
+                <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;">
                     <span class="qmed-telemetry-meta">Active: ({act_e}e, {act_o}o)</span>
                     <span style="color:#cbd5e1;">·</span>
                     <span class="qmed-telemetry-meta">Qubits: {est_q}/{MAX_SIMULATED_QUBITS}</span>
                     <span style="color:#cbd5e1;">·</span>
                     <span class="qmed-telemetry-meta">Depth: {est_d:,}/{MAX_CIRCUIT_DEPTH:,}</span>
+                    {meas_html}
                     {badge_html}
                 </div>
             </div>
@@ -928,6 +1023,60 @@ def render_qee_card(qee: QEEResult) -> None:
         f"{int(round(qee.confidence * 100))}%",
         help="Rule-based score indicating how clearly the molecule falls inside or outside the qubit and circuit-depth thresholds.",
     )
+
+    pauli_n = (
+        qee.pauli_term_count
+        if qee.pauli_term_count is not None
+        else qee.features.get("pauli_term_count")
+    )
+    pauli_source = qee.pauli_term_count_source or qee.features.get("pauli_term_count_source")
+    pauli_is_est = bool(
+        qee.features.get("pauli_term_is_estimate", pauli_source != "exact_mapped_hamiltonian")
+    )
+    pauli_space = qee.features.get("pauli_term_active_space")
+    shots_est = (
+        qee.estimated_shots_per_eval
+        if qee.estimated_shots_per_eval is not None
+        else qee.features.get("estimated_shots_per_eval")
+    )
+    precision_mha = qee.features.get("shot_target_precision_mha", round(HIGH_RELIABILITY_ERROR_HA * 1000.0, 2))
+
+    if pauli_n is not None or shots_est is not None:
+        mcol1, mcol2 = st.columns(2)
+        if pauli_n is not None:
+            space_note = f"({pauli_space[0]}e, {pauli_space[1]}o)" if pauli_space else "active space"
+            if not pauli_is_est:
+                pauli_label = f"Hamiltonian Pauli Terms — Exact {space_note}"
+                pauli_val = f"{pauli_n:,}"
+                pauli_help = (
+                    f"Exact number of Pauli strings in the Qiskit Nature mapped qubit Hamiltonian for {space_note}. "
+                    "Each term contributes to VQE measurement overhead."
+                )
+            else:
+                pauli_label = "Hamiltonian Pauli Terms — Analytic Est. O(N_o^4)"
+                pauli_val = f"~{pauli_n:,} (~{pauli_n:.1e})" if pauli_n >= 1_000_000 else f"~{pauli_n:,}"
+                pauli_help = (
+                    f"Analytic O(N_o^4) estimate for {space_note} because the explicit qubit Hamiltonian "
+                    "was not constructed (molecule too large or skipped as CLASSICAL_ONLY)."
+                )
+            mcol1.metric(pauli_label, pauli_val, help=pauli_help)
+        else:
+            mcol1.metric("Hamiltonian Pauli Terms", "—")
+
+        if shots_est is not None:
+            shots_val = f"~{shots_est:.1e}" if shots_est >= 1_000_000 else f"~{shots_est:,} (~{shots_est:.1e})"
+            shots_help = (
+                f"Rough order-of-magnitude shot budget per single VQE energy evaluation at {precision_mha:.1f} mHa "
+                "(chemical accuracy) target precision, using N_shots = ceil(M * (0.1 / 0.0016)^2). Assumes "
+                "independent ungrouped Pauli sampling, Var(P_i) <= 1, typical coefficient scale 0.1 Ha, and no hardware noise bias."
+            )
+            mcol2.metric(
+                f"Rough Shot Budget / Eval ({precision_mha:.1f} mHa)",
+                shots_val,
+                help=shots_help,
+            )
+        else:
+            mcol2.metric(f"Rough Shot Budget / Eval ({precision_mha:.1f} mHa)", "—")
 
     # Capacity gauges for Qubits and Gate Depth
     q_pct = min(100.0, (float(est_q) / float(MAX_HYBRID_FULL_QUBITS)) * 100.0)
@@ -1439,6 +1588,365 @@ def render_batch_screening_tab(
             )
 
 
+SCAN_MOLECULE_OPTIONS: Dict[str, str] = {
+    "H2 — Hydrogen (H–H Bond Stretch)": "H2",
+    "LiH — Lithium Hydride (Li–H Bond Stretch)": "LiH",
+    "H2O — Water (Symmetric O–H Stretch, 104.52°)": "H2O",
+}
+
+
+def build_bond_scan_pes_figure(scan: BondDissociationScanResult) -> go.Figure:
+    """Build a Plotly Potential Energy Surface figure comparing HF, FCI/CASCI, CCSD(T), and optional VQE."""
+    fig = go.Figure()
+    if not scan.points:
+        return fig
+
+    xs = [p.bond_length_angstrom for p in scan.points]
+    hf_ys = [p.hf_energy for p in scan.points]
+    fci_ys = [p.fci_energy for p in scan.points]
+    ccsd_t_ys = [p.ccsd_t_energy for p in scan.points]
+
+    fig.add_trace(
+        go.Scatter(
+            x=xs,
+            y=hf_ys,
+            mode="lines+markers",
+            name="Classical RHF (PySCF)",
+            line={"color": "#64748b", "width": 2, "dash": "dot"},
+            marker={"size": 7, "symbol": "circle"},
+        )
+    )
+    if any(y is not None for y in fci_ys):
+        fig.add_trace(
+            go.Scatter(
+                x=xs,
+                y=fci_ys,
+                mode="lines+markers",
+                name="Exact FCI / CASCI (PySCF)",
+                line={"color": "#0f172a", "width": 2.5},
+                marker={"size": 7, "symbol": "square"},
+            )
+        )
+    if any(y is not None for y in ccsd_t_ys):
+        fig.add_trace(
+            go.Scatter(
+                x=xs,
+                y=ccsd_t_ys,
+                mode="lines+markers",
+                name="Classical CCSD(T) (PySCF)",
+                line={"color": "#0284c7", "width": 2, "dash": "dash"},
+                marker={"size": 7, "symbol": "diamond"},
+            )
+        )
+
+    vqe_pts = [p for p in scan.points if p.vqe_energy is not None]
+    if vqe_pts:
+        raw_as = vqe_pts[0].vqe_active_space
+        vqe_space = f"({raw_as[0]}e, {raw_as[1]}o)" if raw_as is not None else "active space"
+        fig.add_trace(
+            go.Scatter(
+                x=[p.bond_length_angstrom for p in vqe_pts],
+                y=[p.vqe_energy for p in vqe_pts],
+                mode="markers",
+                name=f"Optional Ideal VQE {vqe_space}",
+                marker={
+                    "size": 11,
+                    "color": "#059669",
+                    "symbol": "star",
+                    "line": {"color": "#0f172a", "width": 1},
+                },
+            )
+        )
+
+    fig.add_vline(
+        x=scan.equilibrium_bond_length_angstrom,
+        line_dash="dot",
+        line_color="#94a3b8",
+        annotation_text=f"Equilibrium ({scan.equilibrium_bond_length_angstrom:.3f} Å)",
+        annotation_position="top right",
+    )
+
+    fig.update_layout(
+        title={
+            "text": f"{scan.molecule_id} Potential Energy Surface — {scan.coordinate_label} ({scan.basis})",
+            "font": {"family": "Plus Jakarta Sans, sans-serif", "size": 15, "color": "#0f172a"},
+        },
+        xaxis_title="Bond Length (Å)",
+        yaxis_title="Total Electronic Energy (Ha)",
+        template="plotly_white",
+        paper_bgcolor="#ffffff",
+        plot_bgcolor="#ffffff",
+        font={"family": "Plus Jakarta Sans, sans-serif", "color": "#0f172a"},
+        xaxis={"gridcolor": "#e2e8f0"},
+        yaxis={"gridcolor": "#e2e8f0"},
+        legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "xanchor": "left", "x": 0.0},
+        height=430,
+        margin={"l": 60, "r": 30, "t": 75, "b": 50},
+    )
+    return fig
+
+
+def build_bond_scan_gap_figure(scan: BondDissociationScanResult) -> go.Figure:
+    """Build a Plotly chart of HF-to-FCI correlation gap and |CCSD(T) - FCI| error (mHa) vs. 1.6 mHa reference."""
+    fig = go.Figure()
+    if not scan.points:
+        return fig
+
+    xs = [p.bond_length_angstrom for p in scan.points]
+    gaps_mha = [p.hf_to_fci_gap_mha for p in scan.points]
+    ccsd_t_errs = [
+        abs(p.ccsd_t_error_vs_fci_mha) if p.ccsd_t_error_vs_fci_mha is not None else None
+        for p in scan.points
+    ]
+
+    if any(g is not None for g in gaps_mha):
+        fig.add_trace(
+            go.Scatter(
+                x=xs,
+                y=gaps_mha,
+                mode="lines+markers",
+                name="HF − FCI Correlation Gap (mHa)",
+                line={"color": "#dc2626", "width": 2.5},
+                marker={"size": 7, "symbol": "circle"},
+            )
+        )
+
+    if any(e is not None for e in ccsd_t_errs):
+        fig.add_trace(
+            go.Scatter(
+                x=xs,
+                y=ccsd_t_errs,
+                mode="lines+markers",
+                name="|CCSD(T) − FCI/CASCI| Error (mHa)",
+                line={"color": "#0284c7", "width": 2, "dash": "dash"},
+                marker={"size": 7, "symbol": "diamond"},
+            )
+        )
+
+    vqe_pts = [p for p in scan.points if p.vqe_error_vs_matched_fci_mha is not None]
+    if vqe_pts:
+        fig.add_trace(
+            go.Scatter(
+                x=[p.bond_length_angstrom for p in vqe_pts],
+                y=[abs(float(p.vqe_error_vs_matched_fci_mha)) for p in vqe_pts],
+                mode="markers",
+                name="|VQE − Matched FCI/CASCI| (mHa)",
+                marker={
+                    "size": 11,
+                    "color": "#059669",
+                    "symbol": "star",
+                    "line": {"color": "#0f172a", "width": 1},
+                },
+            )
+        )
+
+    chem_acc_mha = HIGH_RELIABILITY_ERROR_HA * 1000.0
+    fig.add_hline(
+        y=chem_acc_mha,
+        line_dash="dash",
+        line_color="#059669",
+        line_width=2,
+        annotation_text=f"Chemical Accuracy Reference ({chem_acc_mha:.1f} mHa)",
+        annotation_position="top left",
+    )
+    fig.add_hrect(
+        y0=0.0,
+        y1=chem_acc_mha,
+        fillcolor="rgba(5, 150, 105, 0.08)",
+        line_width=0,
+    )
+
+    fig.update_layout(
+        title={
+            "text": f"{scan.molecule_id} Correlation Gap & Method Error vs. Exact FCI/CASCI (mHa)",
+            "font": {"family": "Plus Jakarta Sans, sans-serif", "size": 15, "color": "#0f172a"},
+        },
+        xaxis_title="Bond Length (Å)",
+        yaxis_title="Energy Gap / Absolute Error (mHa)",
+        template="plotly_white",
+        paper_bgcolor="#ffffff",
+        plot_bgcolor="#ffffff",
+        font={"family": "Plus Jakarta Sans, sans-serif", "color": "#0f172a"},
+        xaxis={"gridcolor": "#e2e8f0"},
+        yaxis={"gridcolor": "#e2e8f0", "rangemode": "tozero"},
+        legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "xanchor": "left", "x": 0.0},
+        height=430,
+        margin={"l": 60, "r": 30, "t": 75, "b": 50},
+    )
+    return fig
+
+
+def render_bond_scans_tab() -> None:
+    """Render Tab 5: Bond-Dissociation Scans for H2, LiH, and H2O (symmetric O-H stretch)."""
+    st.subheader("Bond-Dissociation Scans: Where Hartree–Fock Fails (HF vs. FCI/CASCI vs. CCSD(T))")
+    st.caption(
+        "Stretched covalent bonds introduce strong static (multireference) electron correlation where single-reference "
+        "Hartree–Fock breaks down by tens to hundreds of mHa. Classical PySCF scans (HF, FCI/CASCI, and CCSD(T)) run "
+        "by default and save to data/scans/*.json; VQE is optional per bond length so scans remain fast."
+    )
+
+    c1, c2 = st.columns([1.4, 1.6])
+    with c1:
+        mol_label = st.selectbox(
+            "Select Scan Molecule",
+            options=list(SCAN_MOLECULE_OPTIONS.keys()),
+            key="scan_mol_select",
+            help="Choose H2, LiH, or H2O (symmetric O-H stretch at 104.52 deg).",
+        )
+        mol_id = SCAN_MOLECULE_OPTIONS[mol_label]
+        default_grid = get_default_scan_grid(mol_id)
+
+    with c2:
+        vqe_selected = st.multiselect(
+            "Optional VQE Bond Lengths (Å) — None Selected by Default",
+            options=default_grid,
+            default=[],
+            key=f"scan_vqe_pts_{mol_id}",
+            help="Leave empty to run only fast classical PySCF baselines (HF, FCI/CASCI, CCSD(T)). Select specific bond lengths to overlay optional ideal UCCSD VQE.",
+        )
+
+    b1, b2, b3 = st.columns([1.1, 1.1, 1.0])
+    run_one_clicked = b1.button(
+        f"Run {mol_id} Scan & Save to data/scans/{mol_id.lower()}_scan.json",
+        type="primary",
+        use_container_width=True,
+        key="run_single_scan_btn",
+    )
+    run_all_clicked = b2.button(
+        "Run All 3 Classical Scans (H2, LiH, H2O)",
+        use_container_width=True,
+        key="run_all_scans_btn",
+        help="Computes classical HF, FCI/CASCI, and CCSD(T) scans for H2, LiH, and H2O without VQE and saves all three JSON files to data/scans/.",
+    )
+    vqe_maxiter_scan = int(
+        b3.number_input(
+            "Optional VQE Max Iterations",
+            min_value=10,
+            max_value=200,
+            value=80,
+            disabled=len(vqe_selected) == 0,
+            key="scan_vqe_maxiter",
+        )
+    )
+
+    scan_cache_key = f"bond_scan_result_{mol_id}"
+    if run_one_clicked:
+        with st.spinner(
+            f"Running {mol_id} bond-dissociation scan ({len(default_grid)} points; "
+            f"VQE on {len(vqe_selected)} point(s))..."
+        ):
+            scan_res = run_bond_dissociation_scan(
+                molecule_id=mol_id,
+                bond_lengths=default_grid,
+                vqe_bond_lengths=vqe_selected if vqe_selected else None,
+                vqe_all_points=False,
+                vqe_maxiter=vqe_maxiter_scan,
+                auto_save=True,
+            )
+        st.session_state[scan_cache_key] = scan_res
+        st.success(f"Saved {mol_id} scan to `data/scans/{mol_id.lower()}_scan.json`.")
+
+    if run_all_clicked:
+        with st.spinner("Running classical PySCF bond-dissociation scans for H2, LiH, and H2O..."):
+            for mid in ("H2", "LiH", "H2O"):
+                res_m = run_bond_dissociation_scan(
+                    molecule_id=mid,
+                    vqe_bond_lengths=None,
+                    vqe_all_points=False,
+                    auto_save=True,
+                )
+                st.session_state[f"bond_scan_result_{mid}"] = res_m
+        st.success("Saved classical scans for H2, LiH, and H2O to `data/scans/*.json`.")
+
+    scan_display: Optional[BondDissociationScanResult] = st.session_state.get(scan_cache_key)
+    disk_path = SCANS_DIR / f"{mol_id.lower()}_scan.json"
+    if scan_display is None and disk_path.exists():
+        try:
+            scan_display = load_bond_scan_json(disk_path)
+            st.session_state[scan_cache_key] = scan_display
+        except Exception as exc:
+            st.warning(f"Could not read saved scan file `{disk_path.name}`: {exc}")
+
+    if scan_display is None:
+        st.info(
+            f"No saved scan found at `data/scans/{mol_id.lower()}_scan.json` yet. "
+            f"Click **Run {mol_id} Scan** above to compute live PySCF HF, FCI/CASCI, and CCSD(T) curves."
+        )
+        return
+
+    # Summary metrics highlighting equilibrium vs stretched correlation gap
+    eq_pt = min(
+        scan_display.points,
+        key=lambda p: abs(p.bond_length_angstrom - scan_display.equilibrium_bond_length_angstrom),
+    )
+    valid_gaps = [p for p in scan_display.points if p.hf_to_fci_gap_mha is not None]
+    max_gap_pt = max(valid_gaps, key=lambda p: float(p.hf_to_fci_gap_mha or 0.0)) if valid_gaps else None
+    valid_cc = [p for p in scan_display.points if p.ccsd_t_error_vs_fci_mha is not None]
+    max_cc_err = (
+        max(abs(float(p.ccsd_t_error_vs_fci_mha or 0.0)) for p in valid_cc) if valid_cc else None
+    )
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric(
+        f"Equilibrium HF–FCI Gap ({eq_pt.bond_length_angstrom:.3f} Å)",
+        f"{eq_pt.hf_to_fci_gap_mha:.2f} mHa" if eq_pt.hf_to_fci_gap_mha is not None else "—",
+        help="Correlation energy missed by single-reference Hartree–Fock near equilibrium.",
+    )
+    m2.metric(
+        f"Max Stretched HF–FCI Gap ({max_gap_pt.bond_length_angstrom:.2f} Å)" if max_gap_pt else "Max HF–FCI Gap",
+        f"{max_gap_pt.hf_to_fci_gap_mha:.2f} mHa" if max_gap_pt and max_gap_pt.hf_to_fci_gap_mha is not None else "—",
+        help="Largest correlation gap along the scan; grows steeply as bonds stretch and RHF fails.",
+    )
+    m3.metric(
+        "Max |CCSD(T) − FCI| Error",
+        f"{max_cc_err:.2f} mHa" if max_cc_err is not None else "—",
+        help="Maximum deviation of closed-shell CCSD(T) from exact FCI/CASCI across the scanned geometries.",
+    )
+    m4.metric(
+        "Chemical Accuracy Reference",
+        f"{HIGH_RELIABILITY_ERROR_HA * 1000.0:.1f} mHa",
+        help="1 kcal/mol (~1.6 mHa) target accuracy threshold plotted on the correlation-gap chart.",
+    )
+
+    pcol1, pcol2 = st.columns(2)
+    with pcol1:
+        st.plotly_chart(build_bond_scan_pes_figure(scan_display), use_container_width=True)
+    with pcol2:
+        st.plotly_chart(build_bond_scan_gap_figure(scan_display), use_container_width=True)
+
+    rows = []
+    for p in scan_display.points:
+        rows.append(
+            {
+                "Bond Length (Å)": round(p.bond_length_angstrom, 4),
+                "HF (Ha)": round(p.hf_energy, 8),
+                "FCI/CASCI (Ha)": round(p.fci_energy, 8) if p.fci_energy is not None else None,
+                "CCSD (Ha)": round(p.ccsd_energy, 8) if p.ccsd_energy is not None else None,
+                "CCSD(T) (Ha)": round(p.ccsd_t_energy, 8) if p.ccsd_t_energy is not None else None,
+                "HF–FCI Gap (mHa)": round(p.hf_to_fci_gap_mha, 3) if p.hf_to_fci_gap_mha is not None else None,
+                "CCSD(T) − FCI (mHa)": round(p.ccsd_t_error_vs_fci_mha, 3) if p.ccsd_t_error_vs_fci_mha is not None else None,
+                "CCSD(T) Status": p.ccsd_t_status,
+                "Optional VQE (Ha)": round(p.vqe_energy, 8) if p.vqe_energy is not None else None,
+                "|VQE − Matched FCI| (mHa)": (
+                    round(abs(p.vqe_error_vs_matched_fci_mha), 3)
+                    if p.vqe_error_vs_matched_fci_mha is not None
+                    else None
+                ),
+            }
+        )
+    st.markdown("**Per-Geometry Scan Table**")
+    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+    import json as _json
+
+    st.download_button(
+        f"Download {scan_display.molecule_id} Scan JSON",
+        data=_json.dumps(scan_display.to_dict(), indent=2),
+        file_name=f"{scan_display.molecule_id.lower()}_scan.json",
+        mime="application/json",
+    )
+
+
 def main() -> None:
     """Main Streamlit application entry point for Q-Med."""
     st.set_page_config(
@@ -1530,12 +2038,13 @@ def main() -> None:
             help="Run the full Q-Med workflow: QEE eligibility routing, PySCF HF & FCI baselines, multi-seed VQE (if eligible), and SQLite logging.",
         )
 
-    tab_sim, tab_scan, tab_hist, tab_batch = st.tabs(
+    tab_sim, tab_scan, tab_hist, tab_batch, tab_dissoc = st.tabs(
         [
             "1. 3D Structure, Eligibility & VQE Benchmark",
             "2. H2 Potential Energy Surface & Water Demos",
             "3. SQLite History & Replay",
             "4. Batch Screening",
+            "5. Bond-Dissociation Scans",
         ]
     )
 
@@ -1580,7 +2089,7 @@ def main() -> None:
                 and pipe_res_display.input_identifier == target_input
             ):
                 st.divider()
-                st.subheader("Benchmark Results: VQE vs. PySCF Hartree–Fock & Exact FCI/CASCI")
+                st.subheader("Benchmark Results: VQE vs. PySCF Hartree–Fock, Exact FCI/CASCI & CCSD(T)")
 
                 if pipe_res_display.status_category == "SIMULATION_FAILED":
                     st.error(pipe_res_display.status_message)
@@ -1600,7 +2109,10 @@ def main() -> None:
                         "UNRELIABLE (> 50 mHa or unconverged), INVALID (variational bound violation)."
                     )
                     verdict_tooltip = (
-                        "Quantum-advantage verdict comparing VQE accuracy and runtime against exact PySCF FCI/CASCI."
+                        "Rule-based verdict (never uses wall-clock runtime comparisons): NO_DEMONSTRATED_ADVANTAGE when exact "
+                        "PySCF FCI/CASCI is solved in the matched active space and VQE reliability is HIGH/MEDIUM/LOW (>= 3 seeds); "
+                        "INSUFFICIENT_EVIDENCE when VQE is UNRELIABLE or INVALID, < 3 seeds, or the classical reference is unavailable. "
+                        "POTENTIAL_ADVANTAGE and DEMONSTRATED_ADVANTAGE are reserved for future scale and unreachable in this prototype."
                     )
 
                     b1, b2, b3, b4 = st.columns(4)
@@ -1649,7 +2161,7 @@ def main() -> None:
 
                     # 3. Full Total-Energy & Error Comparison Table below the chart
                     st.markdown("**Total Energies & Multi-Seed Benchmark Table**")
-                    df_res = build_results_dataframe(pipe_res_display)
+                    df_res = build_results_dataframe(pipe_res_display, include_ccsd_t=True)
                     st.dataframe(
                         df_res,
                         use_container_width=True,
@@ -1663,6 +2175,8 @@ def main() -> None:
                             "Mean Runtime (s)": st.column_config.NumberColumn("Mean Runtime (s)", format="%.4f"),
                         },
                     )
+                    if ideal_bm.ccsd_t_note:
+                        st.caption(f"CCSD / CCSD(T) reference note: {ideal_bm.ccsd_t_note}")
 
                     if pipe_res_display.stored_experiment_ids:
                         st.caption(
@@ -1725,6 +2239,9 @@ def main() -> None:
             shots=int(shots),
             db_path=DEFAULT_DB_PATH,
         )
+
+    with tab_dissoc:
+        render_bond_scans_tab()
 
 
 if __name__ == "__main__":

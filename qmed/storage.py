@@ -20,6 +20,7 @@ from qmed.active_space import (
     prepare_active_space_problem,
 )
 from qmed.benchmark import (
+    AdvantageVerdict,
     MultiSeedBenchmarkResult,
     classify_advantage_verdict,
     classify_reliability,
@@ -294,8 +295,8 @@ class PipelineExecutionResult:
         if self.ideal_benchmark is not None:
             return self.ideal_benchmark.verdict
         if self.qee.decision == "CLASSICAL_ONLY":
-            return "NO_DEMONSTRATED_ADVANTAGE"
-        return "INSUFFICIENT_EVIDENCE"
+            return AdvantageVerdict.NO_DEMONSTRATED_ADVANTAGE.value
+        return AdvantageVerdict.INSUFFICIENT_EVIDENCE.value
 
     def to_dict(self) -> Dict[str, Any]:
         """Return a JSON-serializable dictionary of the pipeline execution result."""
@@ -727,6 +728,11 @@ def _aggregate_seed_runs_to_benchmark(
     full_fc_fci_energy: float,
     classical_runtime_sec: float,
     is_ideal: bool,
+    ccsd_energy: Optional[float] = None,
+    ccsd_t_energy: Optional[float] = None,
+    ccsd_t_status: str = "NOT_RUN",
+    ccsd_t_note: str = "",
+    ccsd_runtime_sec: float = 0.0,
 ) -> MultiSeedBenchmarkResult:
     """Aggregate a list of VQERunResult seed runs into a MultiSeedBenchmarkResult."""
     energies = np.array([r.vqe_energy for r in seed_runs], dtype=float)
@@ -766,14 +772,9 @@ def _aggregate_seed_runs_to_benchmark(
         )
 
     verdict = classify_advantage_verdict(
-        converged=all_converged,
-        num_seeds=len(seeds),
         reliability=reliability,
-        abs_error_ha=abs_mean_error_ha,
-        vqe_runtime_sec=mean_vqe_runtime,
-        classical_runtime_sec=classical_runtime_sec,
         classical_exact_available=True,
-        classical_reference_error_ha=0.0,
+        num_seeds=len(seeds),
     )
 
     first = seed_runs[0]
@@ -815,6 +816,11 @@ def _aggregate_seed_runs_to_benchmark(
         verdict=verdict,
         warnings=agg_warnings,
         seed_runs=seed_runs,
+        ccsd_energy=ccsd_energy,
+        ccsd_t_energy=ccsd_t_energy,
+        ccsd_t_status=ccsd_t_status,
+        ccsd_t_note=ccsd_t_note,
+        ccsd_runtime_sec=ccsd_runtime_sec,
     )
 
 
@@ -1135,9 +1141,9 @@ def run_molecule_pipeline(
         primary_id: Optional[int] = None
         if cfg.persist_to_sqlite:
             verdict_str = (
-                "NO_DEMONSTRATED_ADVANTAGE"
+                AdvantageVerdict.NO_DEMONSTRATED_ADVANTAGE.value
                 if qee_decision == "CLASSICAL_ONLY"
-                else "INSUFFICIENT_EVIDENCE"
+                else AdvantageVerdict.INSUFFICIENT_EVIDENCE.value
             )
             qee_cfg = {
                 "run_type": "qee_only",
@@ -1313,6 +1319,13 @@ def run_molecule_pipeline(
             molecule_id=mol_key_for_mapping,
         )
 
+        matched_fci_val = (
+            matched_ref.fci_energy if matched_ref.fci_energy is not None else matched_ref.hf_energy
+        )
+        full_fc_fci_val = (
+            full_fc_ref.fci_energy if full_fc_ref.fci_energy is not None else matched_fci_val
+        )
+
         worker_stage_cb(f"Running Ideal VQE across {len(cfg.seeds)} seed(s)")
         ideal_opt = cfg.ideal_optimizer or "SLSQP"
         ideal_maxiter = int(cfg.ideal_maxiter) if cfg.ideal_maxiter is not None else 200
@@ -1327,8 +1340,8 @@ def run_molecule_pipeline(
                 shots=None,
                 noise_model="ideal",
                 noise_model_name="ideal",
-                matched_reference_energy=matched_ref.fci_energy,
-                full_frozen_core_energy=full_fc_ref.fci_energy,
+                matched_reference_energy=matched_fci_val,
+                full_frozen_core_energy=full_fc_fci_val,
             )
             ideal_runs.append(r_ideal)
 
@@ -1338,10 +1351,15 @@ def run_molecule_pipeline(
             seeds=cfg.seeds,
             seed_runs=ideal_runs,
             matched_hf_energy=matched_ref.hf_energy,
-            matched_fci_energy=matched_ref.fci_energy,
-            full_fc_fci_energy=full_fc_ref.fci_energy,
+            matched_fci_energy=matched_fci_val,
+            full_fc_fci_energy=full_fc_fci_val,
             classical_runtime_sec=matched_ref.total_runtime_sec,
             is_ideal=True,
+            ccsd_energy=full_fc_ref.ccsd_energy,
+            ccsd_t_energy=full_fc_ref.ccsd_t_energy,
+            ccsd_t_status=full_fc_ref.ccsd_t_status,
+            ccsd_t_note=full_fc_ref.ccsd_t_note,
+            ccsd_runtime_sec=full_fc_ref.ccsd_runtime_sec,
         )
 
         noisy_bm: Optional[MultiSeedBenchmarkResult] = None
@@ -1362,8 +1380,8 @@ def run_molecule_pipeline(
                     shots=int(cfg.shots),
                     noise_model=cfg.noisy_mode,
                     noise_model_name=cfg.noisy_mode,
-                    matched_reference_energy=matched_ref.fci_energy,
-                    full_frozen_core_energy=full_fc_ref.fci_energy,
+                    matched_reference_energy=matched_fci_val,
+                    full_frozen_core_energy=full_fc_fci_val,
                 )
                 noisy_runs.append(r_noisy)
 
@@ -1373,10 +1391,15 @@ def run_molecule_pipeline(
                 seeds=cfg.seeds,
                 seed_runs=noisy_runs,
                 matched_hf_energy=matched_ref.hf_energy,
-                matched_fci_energy=matched_ref.fci_energy,
-                full_fc_fci_energy=full_fc_ref.fci_energy,
+                matched_fci_energy=matched_fci_val,
+                full_fc_fci_energy=full_fc_fci_val,
                 classical_runtime_sec=matched_ref.total_runtime_sec,
                 is_ideal=False,
+                ccsd_energy=full_fc_ref.ccsd_energy,
+                ccsd_t_energy=full_fc_ref.ccsd_t_energy,
+                ccsd_t_status=full_fc_ref.ccsd_t_status,
+                ccsd_t_note=full_fc_ref.ccsd_t_note,
+                ccsd_runtime_sec=full_fc_ref.ccsd_runtime_sec,
             )
 
         return {
@@ -1567,7 +1590,9 @@ def run_molecule_pipeline(
             classical_runtime_sec=0.01,
             status="VALID",
             reliability=str(sim_out.get("reliability", "HIGH")),
-            verdict=str(sim_out.get("verdict", "NO_DEMONSTRATED_ADVANTAGE")),
+            verdict=str(
+                sim_out.get("verdict", AdvantageVerdict.NO_DEMONSTRATED_ADVANTAGE.value)
+            ),
             warnings=list(sim_out.get("extra_warnings", [])),
             seed_runs=[synth_seed_run],
         )

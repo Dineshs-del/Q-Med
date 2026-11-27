@@ -1,3 +1,3 @@
-"""Q-Med: Quantum chemistry eligibility and VQE benchmark decision-support prototype."""
+"""Q-Med: Quantum Chemistry Eligibility & VQE Benchmarking Prototype."""
 
 __version__ = "0.1.0"

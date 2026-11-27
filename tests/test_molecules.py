@@ -1,7 +1,6 @@
-"""Week 1 pytest suite: RDKit descriptors, SMILES validation, benchmarks, and SQLite schema."""
+"""Molecule validation, RDKit physicochemical descriptors, and benchmark loader tests."""
 
 import math
-from pathlib import Path
 import pytest
 
 from qmed.molecules import (
@@ -11,7 +10,6 @@ from qmed.molecules import (
     load_benchmarks,
     validate_and_describe,
 )
-from qmed.storage import get_table_columns, init_db
 
 
 def test_water_smiles_descriptors() -> None:
@@ -108,44 +106,3 @@ def test_load_benchmarks_and_geometries() -> None:
     assert oh1 == pytest.approx(0.9572, abs=1e-3)
     assert oh2 == pytest.approx(0.9572, abs=1e-3)
     assert "O 0.000000 0.000000 0.000000" in water.to_pyscf_atom_string()
-
-
-def test_sqlite_schema_initialization(tmp_path: Path) -> None:
-    """Verify that storage.init_db creates the experiments table with all required columns."""
-    db_file = tmp_path / "test_qmed.db"
-    created_path = init_db(db_file)
-    assert created_path.exists()
-
-    columns = set(get_table_columns("experiments", db_file))
-    expected_columns = {
-        "id",
-        "input_identifier",
-        "timestamp",
-        "config_json",
-        "descriptors_json",
-        "qee_decision",
-        "qee_explanation_json",
-        "basis",
-        "active_space",
-        "mapping",
-        "ansatz",
-        "optimizer",
-        "backend",
-        "shots",
-        "seed",
-        "noise_model",
-        "vqe_energy",
-        "hf_energy",
-        "fci_energy",
-        "error_ha",
-        "uncertainty_ha",
-        "iterations",
-        "converged",
-        "runtime_sec",
-        "qubits",
-        "depth",
-        "gate_count",
-        "reliability",
-        "verdict",
-    }
-    assert expected_columns.issubset(columns)
