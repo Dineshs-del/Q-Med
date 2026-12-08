@@ -73,3 +73,21 @@ BATCH_CUSTOM_GEOMETRY_CAPTION: str = (
     "Approximate force-field geometry; reference calculated on the same geometry."
 )
 
+# Noise sweep defaults (simulated depolarizing + readout noise on H2)
+NOISE_SWEEP_DEFAULT_P2Q_GRID: Tuple[float, ...] = (
+    1.0e-5,
+    3.0e-5,
+    1.0e-4,
+    3.0e-4,
+    1.0e-3,
+    3.0e-3,
+    1.0e-2,
+    2.0e-2,
+    3.0e-2,
+)
+NOISE_SWEEP_DEFAULT_P1Q_RATIO: float = 0.1
+NOISE_SWEEP_DEFAULT_RO_RATIO: float = 1.5
+NOISE_SWEEP_DEFAULT_SEEDS: Tuple[int, ...] = (42, 43, 44)
+NOISE_SWEEP_DEFAULT_PATH: Path = DATA_DIR / "scans" / "noise_sweep_h2.json"
+
+

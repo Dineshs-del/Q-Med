@@ -55,6 +55,8 @@ from qmed.storage import (
     run_molecule_pipeline,
     run_qmed_pipeline,
 )
+from qmed.ui_circuit import render_circuit_section
+from qmed.ui_noise_sweep import render_noise_sweep_section
 from qmed.vqe_runner import run_water_option_b_demo
 
 PRESET_MOLECULES: Dict[str, str] = {
@@ -2038,13 +2040,15 @@ def main() -> None:
             help="Run the full Q-Med workflow: QEE eligibility routing, PySCF HF & FCI baselines, multi-seed VQE (if eligible), and SQLite logging.",
         )
 
-    tab_sim, tab_scan, tab_hist, tab_batch, tab_dissoc = st.tabs(
+    tab_sim, tab_scan, tab_hist, tab_batch, tab_dissoc, tab_circuit, tab_noise = st.tabs(
         [
             "1. 3D Structure, Eligibility & VQE Benchmark",
             "2. H2 Potential Energy Surface & Water Demos",
             "3. SQLite History & Replay",
             "4. Batch Screening",
             "5. Bond-Dissociation Scans",
+            "6. UCCSD Circuit Viewer",
+            "7. H2 Noise Sweep",
         ]
     )
 
@@ -2242,6 +2246,12 @@ def main() -> None:
 
     with tab_dissoc:
         render_bond_scans_tab()
+
+    with tab_circuit:
+        render_circuit_section(target_input if target_input in BENCHMARK_PRESET_IDS else "H2")
+
+    with tab_noise:
+        render_noise_sweep_section()
 
 
 if __name__ == "__main__":
